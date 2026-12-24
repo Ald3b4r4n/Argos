@@ -1,0 +1,32 @@
+# Gradle & Build
+.gradle/
+.gradle-build-home/
+.build-tmp/
+.android-home/
+.kotlin/
+build/
+*/build/
+native/build/
+
+# Pacotes compilados (publicados no GitHub Releases, fora do Git)
+release/
+
+# Recursos nativos montados pelo script de build (nao commitar binarios pesados)
+desktop/engine-resources/windows/
+
+# Local & Assinatura Android (NUNCA commitar keystore nem senhas)
+local.properties
+keystore.properties
+keystore/
+*.jks
+*.keystore
+
+# IDE & SO
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+hs_err_pid*.log
+replay_pid*.log
+android-build.log

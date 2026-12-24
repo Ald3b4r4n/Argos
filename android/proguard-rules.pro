@@ -1,0 +1,2 @@
+-dontwarn javax.annotation.**
+-keep class io.github.ald3b4r4n.argos.core.** { *; }
