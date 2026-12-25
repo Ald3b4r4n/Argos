@@ -25,6 +25,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
@@ -40,6 +41,7 @@ import io.github.ald3b4r4n.argos.core.NormalizedCropRect
 import io.github.ald3b4r4n.argos.core.RecordingConfig
 import io.github.ald3b4r4n.argos.core.RecordingState
 import io.github.ald3b4r4n.argos.core.RecordingStats
+import io.github.ald3b4r4n.argos.core.ResolutionPreset
 import io.github.ald3b4r4n.argos.core.VideoCodec
 import io.github.ald3b4r4n.argos.core.VideoContainer
 import kotlinx.coroutines.CoroutineScope
@@ -59,7 +61,9 @@ import kotlin.math.roundToInt
 
 /** Estado compartilhado entre a UI do Argos Android e o serviço de gravação/recorte. */
 object RecordingController {
-    private val _config = MutableStateFlow(RecordingConfig(fps = 60).sanitized(isAndroid = true))
+    private val _config = MutableStateFlow(
+        RecordingConfig(resolution = ResolutionPreset.FHD_1080P, fps = 60).sanitized(isAndroid = true),
+    )
     val config: StateFlow<RecordingConfig> = _config.asStateFlow()
 
     private val _cropRect = MutableStateFlow(NormalizedCropRect())
@@ -71,7 +75,6 @@ object RecordingController {
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
 
-    // Intent de permissão do MediaProjection mantido apenas em memória durante a inicialização
     @Volatile var pendingProjectionCode: Int = 0
     @Volatile var pendingProjectionData: Intent? = null
 
@@ -96,9 +99,49 @@ object RecordingController {
     }
 }
 
+/** Ring buffer simples e seguro para mixar áudio interno + microfone em threads paralelas. */
+private class PcmShortRing(private val capacity: Int = 48_000 * 2) {
+    private val buf = ShortArray(capacity)
+    private var readPos = 0
+    private var writePos = 0
+    private var count = 0
+
+    @Synchronized
+    fun write(src: ShortArray, len: Int) {
+        for (i in 0 until len) {
+            if (count == capacity) {
+                readPos = (readPos + 1) % capacity
+                count--
+            }
+            buf[writePos] = src[i]
+            writePos = (writePos + 1) % capacity
+            count++
+        }
+    }
+
+    @Synchronized
+    fun read(dst: ShortArray, len: Int): Int {
+        val n = minOf(len, count)
+        for (i in 0 until n) {
+            dst[i] = buf[readPos]
+            readPos = (readPos + 1) % capacity
+        }
+        count -= n
+        for (i in n until len) dst[i] = 0
+        return n
+    }
+
+    @Synchronized
+    fun clear() {
+        readPos = 0
+        writePos = 0
+        count = 0
+    }
+}
+
 /**
- * Serviço em primeiro plano responsável pela captura real de tela (tela inteira ou região recortada via OpenGL ES),
- * mixagem de áudio interno + microfone e codificação de vídeo em MP4 (H.264/HEVC) ou WebM (VP9/Opus).
+ * Serviço em primeiro plano para captura de tela (tela inteira ou região recortada via OpenGL ES),
+ * mixagem de áudio interno + microfone e codificação em MP4 (H.264/HEVC) ou WebM (VP9/Opus).
  */
 class ScreenRecordService : Service() {
 
@@ -123,10 +166,16 @@ class ScreenRecordService : Service() {
     @Volatile private var audioTrackIndex = -1
     @Volatile private var muxerStarted = false
     @Volatile private var expectAudio = false
+    @Volatile private var gotFirstVideoKeyFrame = false
+    @Volatile private var writtenVideoFrames = 0L
+    @Volatile private var finalWidth = 0
+    @Volatile private var finalHeight = 0
+    @Volatile private var finalDurationMs = 0L
 
     private var videoDrainThread: Thread? = null
     private var audioThread: Thread? = null
     private var timerJob: Job? = null
+    private var watchdogJob: Job? = null
     private var activeConfig = RecordingConfig()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -160,7 +209,11 @@ class ScreenRecordService : Service() {
         val crop = RecordingController.cropRect.value.sanitized()
         stopping.set(false)
         paused = false
+        pauseStartedNs = 0L
         totalPausedNs = 0L
+        gotFirstVideoKeyFrame = false
+        writtenVideoFrames = 0L
+        finalDurationMs = 0L
 
         val notif = buildNotification("Preparando gravação…", isRecording = false, isPaused = false)
         val fgType = if (Build.VERSION.SDK_INT >= 34) {
@@ -176,7 +229,6 @@ class ScreenRecordService : Service() {
 
         scope.launch {
             try {
-                // Contagem regressiva opcional antes de começar
                 if (activeConfig.countdownSeconds > 0) {
                     for (sec in activeConfig.countdownSeconds downTo 1) {
                         if (stopping.get()) {
@@ -201,6 +253,14 @@ class ScreenRecordService : Service() {
         }
     }
 
+    private data class ConfiguredVideoEncoder(
+        val codec: MediaCodec,
+        val mime: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+    )
+
     @SuppressLint("MissingPermission")
     private fun startRecordingPipeline(
         resultCode: Int,
@@ -223,14 +283,24 @@ class ScreenRecordService : Service() {
         val pixelRegion = if (crop.isFullScreen) null else crop.toPixelRegion(screenW, screenH)
         val baseW = pixelRegion?.width ?: screenW
         val baseH = pixelRegion?.height ?: screenH
-        val (outW, outH) = cfg.resolution.resolveDimensions(baseW, baseH)
+        val (reqW, reqH) = cfg.resolution.resolveDimensions(baseW, baseH)
 
-        // Cria destino no MediaStore (Movies/Argos)
+        // Configura o codificador respeitando limites/alinhamento reais do hardware do aparelho
+        val enc = createVideoEncoder(cfg, reqW, reqH)
+        videoCodec = enc.codec
+        val outW = enc.width
+        val outH = enc.height
+        finalWidth = outW
+        finalHeight = outH
+
+        // Cria arquivo de saída no MediaStore (Movies/Argos)
         val fileName = RecordingConfig.buildFileName(cfg.container)
         val cv = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Video.Media.MIME_TYPE, cfg.container.mimeType)
             put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/Argos")
+            put(MediaStore.Video.Media.WIDTH, outW)
+            put(MediaStore.Video.Media.HEIGHT, outH)
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
@@ -246,19 +316,17 @@ class ScreenRecordService : Service() {
             MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
         }
         muxer = MediaMuxer(pfd.fileDescriptor, muxerFmt)
-        videoTrackIndex = -1
-        audioTrackIndex = -1
-        muxerStarted = false
+        synchronized(muxerLock) {
+            videoTrackIndex = -1
+            audioTrackIndex = -1
+            muxerStarted = false
+            gotFirstVideoKeyFrame = false
+        }
 
-        // Configura MediaCodec de vídeo com fallback seguro de codec
-        val (vCodec, resolvedMime) = createVideoEncoder(cfg, outW, outH)
-        videoCodec = vCodec
-        val codecSurface: Surface = vCodec.createInputSurface()
-        vCodec.start()
-
+        val codecSurface: Surface = enc.codec.createInputSurface()
+        enc.codec.start()
         startMonoNs = System.nanoTime()
 
-        // Se o usuário selecionou uma área específica, passa pelo GlSurfaceCropper (OpenGL ES 2.0)
         val displaySurface: Surface
         val vdWidth: Int
         val vdHeight: Int
@@ -294,24 +362,32 @@ class ScreenRecordService : Service() {
             null,
         )
 
-        // Áudio (Interno + Microfone)
+        // Configura áudio ANTES de drenar vídeo
         val wantAudio = cfg.captureSystemAudio || cfg.captureMicrophone
         expectAudio = wantAudio && setupAudioEncoder(cfg)
 
-        // Thread de drenagem do vídeo
         videoDrainThread = thread(name = "argos-video-drain") {
-            drainCodec(vCodec, isVideo = true)
+            drainCodec(enc.codec, isVideo = true)
         }
 
-        // Thread de captura + mixagem de áudio
         if (expectAudio) {
             audioThread = thread(name = "argos-audio-pipeline") {
                 runAudioLoop(proj, cfg)
             }
+            // Watchdog: se o áudio não entregar formato em 1,5 s, inicia somente vídeo sem travar o arquivo
+            watchdogJob = scope.launch {
+                delay(1500)
+                synchronized(muxerLock) {
+                    if (!muxerStarted && videoTrackIndex >= 0 && audioTrackIndex < 0) {
+                        expectAudio = false
+                        tryStartMuxerLocked()
+                    }
+                }
+            }
         }
 
         val areaTag = if (pixelRegion != null) "Área ${outW}×${outH}" else "Tela ${outW}×${outH}"
-        val encTag = "${resolvedMime.substringAfter('/')} · $areaTag"
+        val encTag = "${enc.mime.substringAfter('/')} · ${enc.fps} fps · $areaTag"
         RecordingController.setStats(
             RecordingStats(
                 state = RecordingState.RECORDING,
@@ -328,6 +404,7 @@ class ScreenRecordService : Service() {
                 val now = System.currentTimeMillis()
                 if (!paused) accMs += (now - last)
                 last = now
+                finalDurationMs = accMs
                 val bytes = runCatching { outputPfd?.statSize ?: 0L }.getOrDefault(0L)
                 RecordingController.setStats(
                     RecordingController.stats.value.copy(
@@ -346,7 +423,50 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun createVideoEncoder(cfg: RecordingConfig, width: Int, height: Int): Pair<MediaCodec, String> {
+    private fun alignDown(value: Int, alignment: Int): Int {
+        val a = alignment.coerceAtLeast(2)
+        return ((value / a) * a).coerceAtLeast(a * 4)
+    }
+
+    private fun fitToCapabilities(
+        caps: MediaCodecInfo.VideoCapabilities?,
+        reqW: Int,
+        reqH: Int,
+        reqFps: Int,
+    ): Triple<Int, Int, Int> {
+        val alignW = maxOf(16, caps?.widthAlignment ?: 16)
+        val alignH = maxOf(16, caps?.heightAlignment ?: 16)
+        var w = alignDown(reqW, alignW)
+        var h = alignDown(reqH, alignH)
+        var fps = reqFps
+
+        if (caps == null) return Triple(w, h, fps)
+
+        // Reduz proporcionalmente se o aparelho não suportar a resolução/FPS solicitados em hardware
+        val scales = listOf(1.0, 0.85, 0.75, 0.65, 0.5)
+        for (s in scales) {
+            val cw = alignDown((reqW * s).roundToInt(), alignW)
+            val ch = alignDown((reqH * s).roundToInt(), alignH)
+            if (caps.areSizeAndRateSupported(cw, ch, fps.toDouble())) {
+                return Triple(cw, ch, fps)
+            }
+        }
+        if (fps > 30) {
+            fps = 30
+            for (s in scales) {
+                val cw = alignDown((reqW * s).roundToInt(), alignW)
+                val ch = alignDown((reqH * s).roundToInt(), alignH)
+                if (caps.areSizeAndRateSupported(cw, ch, fps.toDouble())) {
+                    return Triple(cw, ch, fps)
+                }
+            }
+        }
+        w = alignDown(w.coerceIn(caps.supportedWidths.lower, caps.supportedWidths.upper), alignW)
+        h = alignDown(h.coerceIn(caps.supportedHeights.lower, caps.supportedHeights.upper), alignH)
+        return Triple(w, h, fps)
+    }
+
+    private fun createVideoEncoder(cfg: RecordingConfig, reqW: Int, reqH: Int): ConfiguredVideoEncoder {
         val mimesToTry = when (cfg.container) {
             VideoContainer.WEBM -> listOf(MediaFormat.MIMETYPE_VIDEO_VP9, MediaFormat.MIMETYPE_VIDEO_VP8)
             else -> when (cfg.videoCodec) {
@@ -354,20 +474,27 @@ class ScreenRecordService : Service() {
                 else -> listOf(MediaFormat.MIMETYPE_VIDEO_AVC)
             }
         }
-        val bitrate = cfg.quality.targetVideoBitrateBps(width, height, cfg.fps, cfg.videoCodec)
         var lastErr: Throwable? = null
         for (mime in mimesToTry) {
+            var codec: MediaCodec? = null
             try {
-                val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                codec = MediaCodec.createEncoderByType(mime)
+                val vCaps = runCatching { codec.codecInfo.getCapabilitiesForType(mime).videoCapabilities }.getOrNull()
+                val (w, h, fps) = fitToCapabilities(vCaps, reqW, reqH, cfg.fps)
+                val bitrate = cfg.quality.targetVideoBitrateBps(w, h, fps, cfg.videoCodec)
+                val format = MediaFormat.createVideoFormat(mime, w, h).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, cfg.fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    // Mantém quadros fluindo mesmo com a tela estática (evita vídeos congelados!)
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                 }
-                val codec = MediaCodec.createEncoderByType(mime)
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                return codec to mime
+                return ConfiguredVideoEncoder(codec, mime, w, h, fps)
             } catch (t: Throwable) {
+                runCatching { codec?.release() }
                 lastErr = t
             }
         }
@@ -443,65 +570,152 @@ class ScreenRecordService : Service() {
         } else null
 
         if (sysRec == null && micRec == null) {
-            expectAudio = false
+            synchronized(muxerLock) {
+                expectAudio = false
+                tryStartMuxerLocked()
+            }
             return
         }
 
         val drainThread = thread(name = "argos-audio-drain") { drainCodec(codec, isVideo = false) }
-        val chunkShorts = 960 * 2 // 20 ms @ 48 kHz estéreo
+        val chunkFrames = 1024 // Alinhado exatamente a 1 quadro AAC-LC (21,33 ms @ 48 kHz)
+        val chunkShorts = chunkFrames * 2
+        val sysRing = PcmShortRing()
+        val micRing = PcmShortRing()
+        val producersAlive = AtomicBoolean(true)
+
+        // Threads produtoras paralelas: garante que áudio interno e microfone nunca se bloqueiem
+        val sysThread = sysRec?.let { rec ->
+            thread(name = "argos-audio-sys") {
+                val tmp = ShortArray(chunkShorts)
+                runCatching { rec.startRecording() }
+                while (producersAlive.get() && !stopping.get()) {
+                    val n = rec.read(tmp, 0, tmp.size)
+                    if (n > 0 && !paused) sysRing.write(tmp, n)
+                    else if (n <= 0) Thread.sleep(5)
+                }
+                runCatching { rec.stop(); rec.release() }
+            }
+        }
+        val micThread = micRec?.let { rec ->
+            thread(name = "argos-audio-mic") {
+                val tmp = ShortArray(chunkShorts)
+                runCatching { rec.startRecording() }
+                while (producersAlive.get() && !stopping.get()) {
+                    val n = rec.read(tmp, 0, tmp.size)
+                    if (n > 0 && !paused) micRing.write(tmp, n)
+                    else if (n <= 0) Thread.sleep(5)
+                }
+                runCatching { rec.stop(); rec.release() }
+            }
+        }
+
         val sysBuf = ShortArray(chunkShorts)
         val micBuf = ShortArray(chunkShorts)
         val mixBytes = ByteArray(chunkShorts * 2)
+        val silenceBytes = ByteArray(chunkShorts * 2)
         val sysGain = cfg.systemAudioVolume
         val micGain = cfg.microphoneVolume
-        var totalAudioSamples = 0L
+        var totalAudioFrames = 0L
 
         try {
-            sysRec?.startRecording()
-            micRec?.startRecording()
-            while (!stopping.get()) {
-                val nSys = sysRec?.read(sysBuf, 0, chunkShorts) ?: 0
-                val nMic = micRec?.read(micBuf, 0, chunkShorts) ?: 0
-                if (paused) continue
-                val n = maxOf(nSys, nMic)
-                if (n <= 0) continue
+            // Alimenta quadros silenciosos até o encoder de áudio emitir INFO_OUTPUT_FORMAT_CHANGED (geralmente 1-2 quadros)
+            var primeFrames = 0L
+            var primeTries = 0
+            while (audioTrackIndex < 0 && !stopping.get() && primeTries < 40) {
+                feedAudioBytes(codec, silenceBytes, (primeFrames * 1_000_000L) / AUDIO_RATE)
+                primeFrames += chunkFrames
+                primeTries++
+                Thread.sleep(10)
+            }
+            totalAudioFrames = primeFrames
 
-                for (i in 0 until n) {
-                    val s = if (i < nSys) sysBuf[i] * sysGain else 0f
-                    val m = if (i < nMic) micBuf[i] * micGain else 0f
-                    val v = (s + m).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            var nextTickNs = System.nanoTime()
+            val stepNs = (chunkFrames.toLong() * 1_000_000_000L) / AUDIO_RATE // 21,333 ms
+            while (!stopping.get()) {
+                nextTickNs += stepNs
+                val waitMs = (nextTickNs - System.nanoTime()) / 1_000_000L
+                if (waitMs > 1) Thread.sleep(waitMs)
+                else if (waitMs < -200) nextTickNs = System.nanoTime()
+
+                if (paused) {
+                    sysRing.clear()
+                    micRing.clear()
+                    continue
+                }
+                if (!muxerStarted || !gotFirstVideoKeyFrame) {
+                    sysRing.clear()
+                    micRing.clear()
+                    continue
+                }
+
+                sysRing.read(sysBuf, chunkShorts)
+                micRing.read(micBuf, chunkShorts)
+                for (i in 0 until chunkShorts) {
+                    val v = (sysBuf[i] * sysGain + micBuf[i] * micGain)
+                        .roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                     mixBytes[i * 2] = (v and 0xFF).toByte()
                     mixBytes[i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
                 }
-                val ptsUs = (totalAudioSamples * 1_000_000L) / AUDIO_RATE
-                totalAudioSamples += (n / 2)
-
-                val idx = codec.dequeueInputBuffer(15_000)
-                if (idx >= 0) {
-                    val inBuf = codec.getInputBuffer(idx)
-                    if (inBuf != null) {
-                        inBuf.clear()
-                        val bytesToCopy = minOf(n * 2, inBuf.capacity())
-                        inBuf.put(mixBytes, 0, bytesToCopy)
-                        codec.queueInputBuffer(idx, 0, bytesToCopy, ptsUs, 0)
-                    }
-                }
+                val ptsUs = (totalAudioFrames * 1_000_000L) / AUDIO_RATE
+                totalAudioFrames += chunkFrames
+                feedAudioBytes(codec, mixBytes, ptsUs)
             }
+
             val eosIdx = codec.dequeueInputBuffer(50_000)
             if (eosIdx >= 0) {
-                codec.queueInputBuffer(eosIdx, 0, 0, (totalAudioSamples * 1_000_000L) / AUDIO_RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                codec.queueInputBuffer(
+                    eosIdx,
+                    0,
+                    0,
+                    (totalAudioFrames * 1_000_000L) / AUDIO_RATE,
+                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                )
             }
         } catch (_: Throwable) {
         } finally {
-            runCatching { sysRec?.stop(); sysRec?.release() }
-            runCatching { micRec?.stop(); micRec?.release() }
+            producersAlive.set(false)
+            runCatching { sysThread?.join(1500) }
+            runCatching { micThread?.join(1500) }
             runCatching { drainThread.join(2500) }
+        }
+    }
+
+    private fun feedAudioBytes(codec: MediaCodec, data: ByteArray, ptsUs: Long) {
+        var off = 0
+        while (off < data.size && !stopping.get()) {
+            val idx = codec.dequeueInputBuffer(15_000)
+            if (idx < 0) return
+            val inBuf = codec.getInputBuffer(idx) ?: return
+            inBuf.clear()
+            val n = minOf(data.size - off, inBuf.capacity())
+            inBuf.put(data, off, n)
+            codec.queueInputBuffer(idx, 0, n, ptsUs, 0)
+            off += n
+        }
+    }
+
+    /** Deve ser chamado sempre dentro de synchronized(muxerLock). */
+    private fun tryStartMuxerLocked() {
+        if (muxerStarted) return
+        val m = muxer ?: return
+        val ready = videoTrackIndex >= 0 && (!expectAudio || audioTrackIndex >= 0)
+        if (!ready) return
+        m.start()
+        muxerStarted = true
+        // Força imediatamente um keyframe IDR para que o frame #0 do vídeo seja sempre reproduzível!
+        runCatching {
+            videoCodec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
         }
     }
 
     private fun drainCodec(codec: MediaCodec, isVideo: Boolean) {
         val info = MediaCodec.BufferInfo()
+        var firstRawPtsUs = -1L
         var lastPtsUs = -1L
+        var syncRequested = false
+
         while (true) {
             val outIdx = runCatching { codec.dequeueOutputBuffer(info, 25_000) }.getOrDefault(-99)
             if (outIdx == -99) break
@@ -515,28 +729,49 @@ class ScreenRecordService : Service() {
                         if (!muxerStarted) {
                             val track = m.addTrack(codec.outputFormat)
                             if (isVideo) videoTrackIndex = track else audioTrackIndex = track
-                            val ready = videoTrackIndex >= 0 && (!expectAudio || audioTrackIndex >= 0)
-                            if (ready) {
-                                m.start()
-                                muxerStarted = true
-                            }
+                            tryStartMuxerLocked()
                         }
                     }
                 }
                 outIdx >= 0 -> {
                     val buf = codec.getOutputBuffer(outIdx)
-                    if (buf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        if (!(isVideo && paused)) {
-                            synchronized(muxerLock) {
-                                val track = if (isVideo) videoTrackIndex else audioTrackIndex
-                                if (muxerStarted && track >= 0) {
-                                    // Ajusta PTS descontando pausas e garantindo monotonicidade
-                                    val adjPts = if (isVideo && glCropper == null) {
-                                        (info.presentationTimeUs - (totalPausedNs / 1000L)).coerceAtLeast(0L)
-                                    } else {
-                                        info.presentationTimeUs
+                    val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    if (buf != null && info.size > 0 && !isConfig && !(isVideo && paused)) {
+                        synchronized(muxerLock) {
+                            val track = if (isVideo) videoTrackIndex else audioTrackIndex
+                            if (muxerStarted && track >= 0) {
+                                if (isVideo) {
+                                    // Garante que o primeiro quadro gravado seja sempre um keyframe IDR em PTS = 0
+                                    if (!gotFirstVideoKeyFrame) {
+                                        val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                        if (!isKey) {
+                                            if (!syncRequested) {
+                                                syncRequested = true
+                                                runCatching {
+                                                    codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                                                }
+                                            }
+                                            // Descarta P-frames anteriores ao primeiro keyframe
+                                            runCatching { codec.releaseOutputBuffer(outIdx, false) }
+                                            continue
+                                        }
+                                        gotFirstVideoKeyFrame = true
+                                        firstRawPtsUs = info.presentationTimeUs
                                     }
-                                    val safePts = if (adjPts <= lastPtsUs) lastPtsUs + 1 else adjPts
+                                    val relUs = (info.presentationTimeUs - firstRawPtsUs - (totalPausedNs / 1000L)).coerceAtLeast(0L)
+                                    val safePts = if (lastPtsUs < 0L) 0L else maxOf(lastPtsUs + 1_000L, relUs)
+                                    lastPtsUs = safePts
+                                    info.presentationTimeUs = safePts
+                                    buf.position(info.offset)
+                                    buf.limit(info.offset + info.size)
+                                    if (runCatching { muxer?.writeSampleData(track, buf, info) }.isSuccess) {
+                                        writtenVideoFrames++
+                                    }
+                                } else if (gotFirstVideoKeyFrame) {
+                                    // Rebasa o áudio para começar em 0 us alinhado ao keyframe inicial de vídeo
+                                    if (firstRawPtsUs < 0L) firstRawPtsUs = info.presentationTimeUs
+                                    val relUs = (info.presentationTimeUs - firstRawPtsUs).coerceAtLeast(0L)
+                                    val safePts = if (lastPtsUs < 0L) 0L else maxOf(lastPtsUs + 1L, relUs)
                                     lastPtsUs = safePts
                                     info.presentationTimeUs = safePts
                                     buf.position(info.offset)
@@ -564,6 +799,9 @@ class ScreenRecordService : Service() {
                 pauseStartedNs = 0L
             }
             paused = false
+            runCatching {
+                videoCodec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+            }
         }
         RecordingController.setStats(
             RecordingController.stats.value.copy(state = if (paused) RecordingState.PAUSED else RecordingState.RECORDING),
@@ -575,14 +813,18 @@ class ScreenRecordService : Service() {
         RecordingController.setStats(RecordingController.stats.value.copy(state = RecordingState.FINALIZING))
         scope.launch {
             timerJob?.cancel()
+            watchdogJob?.cancel()
             runCatching { videoCodec?.signalEndOfInputStream() }
             runCatching { audioThread?.join(3000) }
             runCatching { videoDrainThread?.join(4000) }
             val savedName = RecordingController.stats.value.outputPath
-            cleanup(keepFile = muxerStarted)
-            RecordingController.setStats(RecordingStats(state = RecordingState.IDLE, outputPath = savedName))
-            if (muxerStarted && savedName != null) {
+            val ok = muxerStarted && writtenVideoFrames > 0L
+            cleanup(keepFile = ok)
+            RecordingController.setStats(RecordingStats(state = RecordingState.IDLE, outputPath = if (ok) savedName else null))
+            if (ok && savedName != null) {
                 RecordingController.postNotice("Vídeo salvo em Movies/Argos/$savedName")
+            } else {
+                RecordingController.postNotice("Gravação muito curta ou sem quadros capturados.")
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -609,7 +851,12 @@ class ScreenRecordService : Service() {
         outputPfd = null
         outputUri?.let { uri ->
             if (keepFile) {
-                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                val done = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                    if (finalDurationMs > 0L) put(MediaStore.Video.Media.DURATION, finalDurationMs)
+                    if (finalWidth > 0) put(MediaStore.Video.Media.WIDTH, finalWidth)
+                    if (finalHeight > 0) put(MediaStore.Video.Media.HEIGHT, finalHeight)
+                }
                 runCatching { contentResolver.update(uri, done, null, null) }
             } else {
                 runCatching { contentResolver.delete(uri, null, null) }

@@ -3,6 +3,7 @@ package io.github.ald3b4r4n.argos.android
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -27,6 +28,8 @@ class MainActivity : ComponentActivity() {
             RecordingController.pendingProjectionCode = result.resultCode
             RecordingController.pendingProjectionData = result.data
             ScreenRecordService.start(this)
+            // Recolhe o Argos automaticamente para você já ficar na tela/jogo que quer gravar
+            moveTaskToBack(true)
         } else {
             RecordingController.postNotice("Permissão de captura de tela cancelada.")
         }
@@ -72,7 +75,13 @@ class MainActivity : ComponentActivity() {
 
     private fun launchScreenProjectionPrompt() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
-        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            // Trava direto na tela inteira (remove o seletor "Compartilhar um app" do Android 14+)
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
+        projectionLauncher.launch(intent)
     }
 
     private fun openOverlayRegionPicker() {

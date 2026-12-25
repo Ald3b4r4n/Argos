@@ -9,6 +9,15 @@ data class ChangelogEntry(
 /** Histórico exibido na tela Sobre (Windows e Android). */
 val CHANGELOG: List<ChangelogEntry> = listOf(
     ChangelogEntry(
+        version = "1.0.1",
+        date = "2026-12-24",
+        notes = listOf(
+            "Android: corrigido bug de timestamps (PTS) entre vídeo e áudio que fazia vídeos gravados travarem no primeiro quadro.",
+            "Android: garantido keyframe IDR inicial em 0s, repetição automática de quadros em tela parada, alinhamento de resolução aos limites do hardware (16 px) e mixagem paralela de áudio interno + microfone.",
+            "Android 14+: confirmação de captura agora abre direto para a tela inteira (sem a etapa extra 'Compartilhar um app') e o Argos minimiza automaticamente ao iniciar.",
+        ),
+    ),
+    ChangelogEntry(
         version = "1.0.0",
         date = "2026-12-24",
         notes = listOf(
