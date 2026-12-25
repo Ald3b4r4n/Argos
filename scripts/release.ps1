@@ -54,6 +54,13 @@ if ($tagExists) {
 }
 
 Write-Host "==> Publicando release $tag em $Repo..." -ForegroundColor Cyan
-& gh release create $tag @($files.FullName) --repo $Repo --title "Argos $Version" --notes $Notes --latest
-if ($LASTEXITCODE -ne 0) { throw 'Falha ao publicar release no GitHub.' }
+$notesFile = Join-Path $dist 'release-notes.tmp.md'
+try {
+    [System.IO.File]::WriteAllText($notesFile, $Notes, [System.Text.UTF8Encoding]::new($false))
+    & gh release create $tag @($files.FullName) --repo $Repo --title "Argos $Version" --notes-file $notesFile --latest
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao publicar release no GitHub.' }
+}
+finally {
+    if (Test-Path $notesFile) { Remove-Item $notesFile -Force -ErrorAction SilentlyContinue }
+}
 Write-Host "==> Release $tag publicada com sucesso!" -ForegroundColor Green
